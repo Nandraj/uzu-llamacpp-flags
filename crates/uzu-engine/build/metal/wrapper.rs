@@ -34,8 +34,11 @@ pub fn wrappers(
     let mut next_index = 0usize;
 
     for kernel in kernels {
-        let specialize_count =
-            kernel.arguments.iter().filter(|a| matches!(&a.argument_type, MetalArgumentType::Specialize(_))).count();
+        let specialize_count = kernel
+            .arguments
+            .iter()
+            .filter(|a| matches!(&a.argument_type, MetalArgumentType::Specialize { .. }))
+            .count();
 
         if specialize_count > 0 {
             base_indices.insert(kernel.name.clone(), next_index);
@@ -86,7 +89,7 @@ fn specialize_bindings<'a>(
     kernel
         .arguments
         .iter()
-        .filter(|a| matches!(&a.argument_type, MetalArgumentType::Specialize(_)))
+        .filter(|a| matches!(&a.argument_type, MetalArgumentType::Specialize { .. }))
         .map(|argument| {
             let name_suffix = format!("{}_{}", kernel.name, argument.name);
             let enum_type = is_enum_c_type(gpu_type_paths, &argument.c_type)
@@ -156,6 +159,33 @@ fn kernel_wrappers(
     let header = base_index.map(|&base| kernel_header(&bindings, base).into_boxed_str());
     let parameters = kernel.variants.as_deref();
 
+    let local_dimensions = kernel
+        .arguments
+        .iter()
+        .filter_map(|arg| match &arg.argument_type {
+            MetalArgumentType::Axis(_, size) | MetalArgumentType::Threads(size) => Some(size.as_ref()),
+            _ => None,
+        })
+        .collect_vec();
+    // NOTE: Metal's optional occupancy hint cannot contain pipeline function constants.
+    let specialized_size = local_dimensions
+        .iter()
+        .flat_map(|s| s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
+        .any(|ident| ident == "context" || bindings.iter().any(|binding| binding.argument.name.as_ref() == ident));
+    let threadgroup_hint = if specialized_size {
+        String::new()
+    } else {
+        let size = local_dimensions.iter().map(|s| format!("({s})")).join(" * ");
+        format!(
+            ", max_total_threads_per_threadgroup({})",
+            if size.is_empty() {
+                "1"
+            } else {
+                &size
+            }
+        )
+    };
+
     let selections: Vec<Box<[usize]>> = if let Some(parameters) = parameters {
         let constraints = Constraints::new(
             parameters.iter().flat_map(|tp| tp.variants.iter().map(|v| v.as_ref())),
@@ -193,21 +223,6 @@ fn kernel_wrappers(
             (static_mangle(kernel.name.as_ref(), [] as [&str; 0]), kernel.name.to_string())
         };
 
-        let max_total_threads_per_threadgroup = kernel
-            .arguments
-            .iter()
-            .filter_map(|a| match &a.argument_type {
-                MetalArgumentType::Axis(_, l) | MetalArgumentType::Threads(l) => Some(format!("({l})")),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-
-        let max_total_threads_per_threadgroup = if !max_total_threads_per_threadgroup.is_empty() {
-            max_total_threads_per_threadgroup.join(" * ")
-        } else {
-            "1".to_string()
-        };
-
         let (mut wrapper_arguments, condition_definitions): (Vec<_>, Vec<_>) = kernel
             .arguments
             .iter()
@@ -225,7 +240,7 @@ fn kernel_wrappers(
             })
             .unzip();
 
-        for (threadgroup_index, argument) in optional_shared_arguments(kernel).enumerate() {
+        for (threadgroup_index, argument) in dynamic_shared_arguments(kernel).enumerate() {
             let element_type = shared_element_type(&argument.c_type);
             wrapper_arguments.push(format!("{element_type}* {} [[threadgroup({threadgroup_index})]]", argument.name));
         }
@@ -256,7 +271,7 @@ fn kernel_wrappers(
         let wrapper_arguments = wrapper_arguments.join(", ");
 
         let shared_definitions = kernel.arguments.iter().filter_map(|a| match &a.argument_type {
-            MetalArgumentType::Shared(dimensions) if a.condition.is_none() => {
+            MetalArgumentType::Shared(dimensions) => {
                 let element_type = shared_element_type(&a.c_type);
                 let dimensions = dimensions.as_deref().map(|d| format!("[{d}]")).unwrap_or_default();
                 Some(format!("{element_type} {}{dimensions}", a.name))
@@ -272,13 +287,13 @@ fn kernel_wrappers(
                 .arguments
                 .iter()
                 .map(|a| match &a.argument_type {
-                    MetalArgumentType::Shared(_) if a.condition.is_some() => {
+                    MetalArgumentType::DynamicShared(_) => {
                         format!("({}){}", a.c_type, a.name)
                     },
                     MetalArgumentType::Device
                     | MetalArgumentType::Constant
                     | MetalArgumentType::Shared(_)
-                    | MetalArgumentType::Specialize(_) => a.name.to_string(),
+                    | MetalArgumentType::Specialize { .. } => a.name.to_string(),
                     MetalArgumentType::Axis(..) => {
                         format!("__dsl_axis_idx.{}", group_axis_letters.next().unwrap())
                     },
@@ -315,7 +330,7 @@ fn kernel_wrappers(
 
         variants.push(VariantWrapper {
             source: format!(
-                "{defs}\n{condition_definitions}\n[[kernel, max_total_threads_per_threadgroup({max_total_threads_per_threadgroup})]] void {wrapper_name}({wrapper_arguments}) {{\n{wrapper_body}}}\n{undefs}"
+                "{defs}\n{condition_definitions}\n[[kernel{threadgroup_hint}]] void {wrapper_name}({wrapper_arguments}) {{\n{wrapper_body}}}\n{undefs}"
             )
             .into(),
             name: wrapper_name.into_boxed_str(),
@@ -331,6 +346,6 @@ fn kernel_wrappers(
     })
 }
 
-fn optional_shared_arguments(kernel: &MetalKernelInfo) -> impl Iterator<Item = &MetalArgument> {
-    kernel.arguments.iter().filter(|argument| argument.is_optional_shared())
+fn dynamic_shared_arguments(kernel: &MetalKernelInfo) -> impl Iterator<Item = &MetalArgument> {
+    kernel.arguments.iter().filter(|argument| matches!(argument.argument_type, MetalArgumentType::DynamicShared(_)))
 }

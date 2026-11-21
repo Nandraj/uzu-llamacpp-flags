@@ -66,6 +66,8 @@ impl<'context> HostExpressionRewriter<'context> {
                 variant.field_name.clone()
             } else if specialization_names.contains(&name) {
                 format_ident!("specialize_{name}")
+            } else if name == "context" {
+                return Some(syn::parse_quote! { command_buffer.context() });
             } else {
                 return None;
             };
